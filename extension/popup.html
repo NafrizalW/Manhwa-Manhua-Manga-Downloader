@@ -1,0 +1,106 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8" />
+  <title>KomikGrabber</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <header class="header">
+    <div class="logo-wrap">
+      <div class="logo">KG</div>
+      <div>
+        <h1>KomikGrabber</h1>
+        <span id="serverStatus" class="status offline">Mengecek server...</span>
+      </div>
+    </div>
+    <button id="btnOpenDashboard" class="btn-mini" title="Buka Dashboard Lokal">🖥️ Dashboard</button>
+  </header>
+
+  <section class="scan-bar">
+    <button id="btnAutoScrollScan" class="btn btn-primary">🔄 Auto-Scroll &amp; Scan</button>
+    <button id="btnFastScan" class="btn btn-ghost">⚡ Scan Cepat</button>
+    <button id="btnScanChapters" class="btn btn-ghost" title="Deteksi daftar chapter di halaman seri">📚 Batch TOC</button>
+  </section>
+
+  <div id="statusMsg" class="msg hidden"></div>
+
+  <section id="imagesSection" class="panel hidden">
+    <div class="row">
+      <div class="col">
+        <label>Judul Komik</label>
+        <input type="text" id="seriesInput" />
+      </div>
+      <div class="col w-130">
+        <label>Chapter</label>
+        <input type="text" id="chapterInput" />
+      </div>
+    </div>
+
+    <div class="row mt-8">
+      <div class="col">
+        <label>Konversi Gambar</label>
+        <select id="convertSelect">
+          <option value="jpg" selected>WebP/Semua → JPG</option>
+          <option value="original">Format Asli</option>
+          <option value="png">Semua → PNG</option>
+        </select>
+      </div>
+      <div class="col">
+        <label>Output Server Lokal</label>
+        <div class="checks">
+          <label><input type="checkbox" name="fmt" value="folder" checked /> Folder</label>
+          <label><input type="checkbox" name="fmt" value="zip" checked /> ZIP</label>
+          <label><input type="checkbox" name="fmt" value="cbz" /> CBZ</label>
+          <label><input type="checkbox" name="fmt" value="pdf" checked /> PDF</label>
+        </div>
+      </div>
+    </div>
+
+    <div class="toolbar mt-8">
+      <label class="inline-opt" title="Aktifkan jika situs komik memerlukan login akun atau gambar gagal diambil server">
+        <input type="checkbox" id="chkFetchInTab" /> Ambil gambar via sesi login browser
+      </label>
+    </div>
+
+    <div class="toolbar mt-8">
+      <span id="countInfo">0 dipilih</span>
+      <div class="mini-btns">
+        <button id="btnAll" class="btn-mini">Semua</button>
+        <button id="btnNone" class="btn-mini">Kosong</button>
+      </div>
+    </div>
+
+    <div id="thumbList" class="thumb-list"></div>
+
+    <div class="action-stack mt-8">
+      <button id="btnSendQueue" class="btn btn-accent">🚀 Download via Server Lokal (Folder/ZIP/CBZ/PDF)</button>
+      <div class="row">
+        <button id="btnSendPreview" class="btn btn-ghost flex-1">🖥️ Preview di Dashboard</button>
+        <button id="btnStandaloneZip" class="btn btn-ghost flex-1">💾 ZIP/CBZ Langsung</button>
+      </div>
+    </div>
+  </section>
+
+  <section id="chaptersSection" class="panel hidden">
+    <div class="col">
+      <label>Judul Seri Komik</label>
+      <input type="text" id="tocSeriesInput" />
+    </div>
+    <div class="toolbar mt-8">
+      <span id="tocCountInfo">0 chapter</span>
+      <div class="mini-btns">
+        <button id="btnTocAll" class="btn-mini">Semua</button>
+        <button id="btnTocNone" class="btn-mini">Kosong</button>
+      </div>
+    </div>
+    <div id="tocList" class="toc-list"></div>
+    <button id="btnQueueBatchServer" class="btn btn-accent mt-8 w-full">
+      🚀 Kirim Chapter Terpilih ke Antrean Server Lokal
+    </button>
+  </section>
+
+  <script src="zip_writer.js"></script>
+  <script src="popup.js"></script>
+</body>
+</html>

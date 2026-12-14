@@ -1,0 +1,296 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>KomikGrabber Studio — Universal Manga, Manhwa & Manhua Downloader</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-logo">KG</div>
+      <div>
+        <h1>KomikGrabber Studio</h1>
+        <p>Universal Manga • Manhwa • Manhua Downloader &amp; Converter</p>
+      </div>
+    </div>
+    <div class="topbar-actions">
+      <span id="serverBadge" class="status-pill online">Server Lokal Aktif</span>
+      <button id="btnOpenRootFolder" class="btn btn-ghost" title="Buka folder unduhan di Windows Explorer">
+        📂 Buka Folder Unduhan
+      </button>
+    </div>
+  </header>
+
+  <main class="layout">
+    <section class="workspace">
+      <nav class="tabs">
+        <button class="tab active" data-tab="single">🔍 Scan &amp; Preview Chapter</button>
+        <button class="tab" data-tab="batch">📚 Batch Download Banyak Chapter</button>
+        <button class="tab" data-tab="extension">🧩 Ekstensi Browser (Semua Situs)</button>
+      </nav>
+
+      <!-- TAB 1: SINGLE SCAN & PREVIEW -->
+      <div id="tab-single" class="tab-panel active">
+        <div class="card">
+          <div class="form-row">
+            <div class="field flex-grow">
+              <label for="chapterUrl">URL Chapter Manga / Manhwa / Manhua</label>
+              <input
+                type="url"
+                id="chapterUrl"
+                placeholder="https://contoh-situs-komik.com/solo-leveling-chapter-1/"
+                autocomplete="off"
+              />
+            </div>
+            <div class="field w-190">
+              <label for="scanMode">Metode Deteksi</label>
+              <select id="scanMode">
+                <option value="auto" selected>Otomatis (Cepat + Auto-Scroll)</option>
+                <option value="browser">Browser Auto-Scroll (Lazy-Load Penuh)</option>
+                <option value="fast">Mode Cepat (HTML/Script)</option>
+              </select>
+            </div>
+            <div class="field w-130">
+              <label for="minWidthInput">Filter Lebar Min (px)</label>
+              <input type="number" id="minWidthInput" value="280" min="50" max="1200" step="10" />
+            </div>
+            <div class="field btn-align">
+              <button id="btnScanChapter" class="btn btn-primary">⚡ Scan Gambar</button>
+            </div>
+          </div>
+          <div id="scanAlert" class="alert hidden"></div>
+        </div>
+
+        <div id="previewWorkspace" class="card hidden">
+          <div class="section-header">
+            <h2>Pengaturan Penamaan &amp; Format Output</h2>
+            <span id="engineBadge" class="badge">Engine: Auto</span>
+          </div>
+
+          <div class="form-row">
+            <div class="field flex-grow">
+              <label for="seriesTitleInput">Judul Komik (Nama Folder Utama)</label>
+              <input type="text" id="seriesTitleInput" placeholder="Contoh: Solo Leveling" />
+            </div>
+            <div class="field w-240">
+              <label for="chapterTitleInput">Nama Chapter</label>
+              <input type="text" id="chapterTitleInput" placeholder="Contoh: Chapter 01" />
+            </div>
+            <div class="field w-240">
+              <label for="convertSelect">Konversi Gambar</label>
+              <select id="convertSelect">
+                <option value="jpg" selected>Konversi WebP/Semua → JPG (Rekomendasi)</option>
+                <option value="original">Pertahankan Format Asli (WebP/JPG/PNG)</option>
+                <option value="png">Konversi Semua → PNG (Lossless)</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="output-bar">
+            <div class="format-checks">
+              <span class="label-inline">Simpan Sebagai:</span>
+              <label class="check-pill"><input type="checkbox" name="outFmt" value="folder" checked /> 📁 Folder Gambar</label>
+              <label class="check-pill"><input type="checkbox" name="outFmt" value="zip" checked /> 🗜️ ZIP</label>
+              <label class="check-pill"><input type="checkbox" name="outFmt" value="cbz" /> 📖 CBZ (Mihon/Komik)</label>
+              <label class="check-pill"><input type="checkbox" name="outFmt" value="pdf" checked /> 📄 PDF Siap Baca</label>
+            </div>
+            <button id="btnDownloadSelected" class="btn btn-accent">
+              ⬇️ Download Halaman Terpilih (<span id="selectedCountBtn">0</span>)
+            </button>
+          </div>
+
+          <hr class="divider" />
+
+          <div class="filter-toolbar">
+            <div class="filter-stats">
+              <strong id="statsSummary">0 dipilih</strong>
+              <span id="filteredSummary" class="muted"></span>
+            </div>
+            <div class="filter-actions">
+              <label class="toggle-inline">
+                <input type="checkbox" id="toggleShowFiltered" />
+                <span>Tampilkan gambar iklan/ikon yang disaring</span>
+              </label>
+              <button id="btnSelectAll" class="btn btn-sm">Pilih Semua Lolos Filter</button>
+              <button id="btnDeselectAll" class="btn btn-sm">Kosongkan</button>
+              <button id="btnInvertSelection" class="btn btn-sm">Balik Pilihan</button>
+            </div>
+          </div>
+
+          <div id="imageGrid" class="image-grid"></div>
+        </div>
+      </div>
+
+      <!-- TAB 2: BATCH DOWNLOAD -->
+      <div id="tab-batch" class="tab-panel">
+        <div class="card">
+          <h2>Pengaturan Output Batch</h2>
+          <p class="muted">Berlaku untuk seluruh chapter yang dimasukkan ke antrean batch di bawah.</p>
+          <div class="form-row mt-12">
+            <div class="field w-240">
+              <label for="batchConvertSelect">Konversi Gambar</label>
+              <select id="batchConvertSelect">
+                <option value="jpg" selected>Konversi WebP/Semua → JPG</option>
+                <option value="original">Format Asli</option>
+                <option value="png">Konversi → PNG</option>
+              </select>
+            </div>
+            <div class="field w-220">
+              <label for="batchScanMode">Metode Scan</label>
+              <select id="batchScanMode">
+                <option value="auto" selected>Otomatis (Cepat + Browser)</option>
+                <option value="browser">Browser Auto-Scroll</option>
+                <option value="fast">Mode Cepat</option>
+              </select>
+            </div>
+            <div class="field flex-grow">
+              <label>Format Hasil Simpan</label>
+              <div class="format-checks compact">
+                <label class="check-pill"><input type="checkbox" name="batchFmt" value="folder" checked /> 📁 Folder</label>
+                <label class="check-pill"><input type="checkbox" name="batchFmt" value="zip" checked /> 🗜️ ZIP</label>
+                <label class="check-pill"><input type="checkbox" name="batchFmt" value="cbz" /> 📖 CBZ</label>
+                <label class="check-pill"><input type="checkbox" name="batchFmt" value="pdf" checked /> 📄 PDF</label>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <h2>Cara 1 — Ambil Otomatis dari Halaman Utama Seri Komik</h2>
+          <p class="muted">Tempel link halaman info/daftar chapter komik, lalu pilih chapter yang ingin didownload sekaligus.</p>
+          <div class="form-row mt-12">
+            <div class="field flex-grow">
+              <input
+                type="url"
+                id="seriesTocUrl"
+                placeholder="https://contoh-situs-komik.com/manga/solo-leveling/"
+              />
+            </div>
+            <button id="btnFetchChapters" class="btn btn-primary">📋 Ambil Daftar Chapter</button>
+          </div>
+          <div id="tocAlert" class="alert hidden"></div>
+
+          <div id="tocResults" class="hidden mt-16">
+            <div class="form-row">
+              <div class="field flex-grow">
+                <label for="tocSeriesTitle">Judul Seri</label>
+                <input type="text" id="tocSeriesTitle" />
+              </div>
+              <div class="field w-130">
+                <label for="rangeFrom">Dari Ch #</label>
+                <input type="number" id="rangeFrom" placeholder="1" step="any" />
+              </div>
+              <div class="field w-130">
+                <label for="rangeTo">Sampai Ch #</label>
+                <input type="number" id="rangeTo" placeholder="50" step="any" />
+              </div>
+              <div class="field btn-align">
+                <button id="btnApplyRange" class="btn btn-sm">Pilih Rentang</button>
+              </div>
+            </div>
+
+            <div class="filter-toolbar">
+              <strong id="tocCountLabel">0 chapter dipilih</strong>
+              <div class="filter-actions">
+                <button id="btnTocAll" class="btn btn-sm">Pilih Semua</button>
+                <button id="btnTocNone" class="btn btn-sm">Kosongkan</button>
+                <button id="btnQueueTocChapters" class="btn btn-accent">🚀 Masukkan ke Antrean Batch</button>
+              </div>
+            </div>
+            <div id="chapterListGrid" class="chapter-list-grid"></div>
+          </div>
+        </div>
+
+        <div class="card">
+          <h2>Cara 2 — Tempel Banyak Link Chapter Sekaligus</h2>
+          <p class="muted">Masukkan 1 URL chapter per baris.</p>
+          <div class="field mt-12">
+            <label for="manualBatchSeries">Nama Seri (Opsional — jika kosong akan dideteksi otomatis per halaman)</label>
+            <input type="text" id="manualBatchSeries" placeholder="Contoh: Omniscient Reader" />
+          </div>
+          <div class="field mt-12">
+            <label for="batchUrlsTextarea">Daftar URL Chapter</label>
+            <textarea
+              id="batchUrlsTextarea"
+              rows="6"
+              placeholder="https://situskomik.com/komik-a-chapter-1/&#10;https://situskomik.com/komik-a-chapter-2/&#10;https://situskomik.com/komik-a-chapter-3/"
+            ></textarea>
+          </div>
+          <div class="right-actions mt-12">
+            <button id="btnQueueManualUrls" class="btn btn-accent">➕ Tambahkan Semua ke Antrean</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- TAB 3: BROWSER EXTENSION GUIDE -->
+      <div id="tab-extension" class="tab-panel">
+        <div class="card">
+          <h2>🧩 Ekstensi Browser KomikGrabber (Chrome / Edge / Brave)</h2>
+          <p class="lead">
+            Beberapa situs manga/manhwa memerlukan login atau dilindungi verifikasi browser. Dengan memasang
+            <strong>Ekstensi Browser KomikGrabber</strong>, kamu cukup membuka chapter seperti biasa di browser lalu
+            klik 1 tombol untuk <strong>Auto-Scroll Lazy-Load</strong> dan mengirimnya ke Dashboard ini (atau download langsung!).
+          </p>
+
+          <div class="steps-grid mt-16">
+            <div class="step-box">
+              <span class="step-num">1</span>
+              <h3>Buka Halaman Ekstensi</h3>
+              <p>Di Chrome ketik <code>chrome://extensions</code> atau di Edge ketik <code>edge://extensions</code>.</p>
+            </div>
+            <div class="step-box">
+              <span class="step-num">2</span>
+              <h3>Aktifkan Developer Mode</h3>
+              <p>Nyalakan sakelar <strong>Developer mode</strong> (Mode Pengembang) di pojok kanan/kiri atas.</p>
+            </div>
+            <div class="step-box">
+              <span class="step-num">3</span>
+              <h3>Klik "Load unpacked"</h3>
+              <p>Pilih folder <code>extension</code> di dalam direktori proyek KomikGrabber ini.</p>
+            </div>
+            <div class="step-box">
+              <span class="step-num">4</span>
+              <h3>Buka Situs Komik Mana Saja!</h3>
+              <p>Klik ikon <strong>KG</strong> di toolbar browser → klik <em>Auto-Scroll &amp; Scan</em> → kirim ke PDF/CBZ/ZIP!</p>
+            </div>
+          </div>
+
+          <div class="mt-16">
+            <button id="btnOpenExtensionFolder" class="btn btn-primary">📂 Buka Lokasi Folder Extension di Explorer</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <aside class="queue-panel">
+      <div class="queue-header">
+        <div>
+          <h2>📥 Antrean &amp; Riwayat</h2>
+          <p id="downloadDirLabel" class="muted small-path"></p>
+        </div>
+        <button id="btnClearFinished" class="btn btn-sm" title="Bersihkan riwayat selesai">Bersihkan</button>
+      </div>
+      <div id="queueList" class="queue-list">
+        <div class="empty-state">Belum ada antrean download. Scan chapter atau kirim dari Ekstensi Browser!</div>
+      </div>
+    </aside>
+  </main>
+
+  <div id="lightboxModal" class="modal hidden">
+    <div class="modal-backdrop" id="modalBackdrop"></div>
+    <div class="modal-content">
+      <div class="modal-bar">
+        <span id="lightboxCaption">Halaman</span>
+        <button id="btnCloseModal" class="btn btn-sm">✕ Tutup</button>
+      </div>
+      <div class="modal-body">
+        <img id="lightboxImg" src="" alt="Preview Halaman" />
+      </div>
+    </div>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

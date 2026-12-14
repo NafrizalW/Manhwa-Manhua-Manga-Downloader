@@ -1,0 +1,15 @@
+# Hasil unduhan komik
+downloads/
+
+# Cache Python & Virtual Environment
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+ENV/
+.env
+
+# File OS / Editor
+.DS_Store
+Thumbs.db
