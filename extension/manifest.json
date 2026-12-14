@@ -1,19 +1,19 @@
 {
   "manifest_version": 3,
   "name": "KomikGrabber — Manga, Manhwa & Manhua Downloader",
-  "version": "1.0.0",
-  "description": "Deteksi & download gambar manga, manhwa, manhua dari hampir semua situs komik dengan Auto-Scroll Lazy-Load, konversi WebP ke JPG, ZIP, CBZ & PDF.",
+  "version": "1.1.0",
+  "description": "Deteksi & download gambar manga, manhwa, manhua dengan Auto-Scroll Lazy-Load, konversi WebP ke JPG, ZIP, CBZ & PDF.",
   "permissions": [
     "activeTab",
     "scripting",
-    "downloads",
-    "tabs",
-    "storage"
+    "downloads"
   ],
   "host_permissions": [
-    "http://127.0.0.1:8765/*",
-    "<all_urls>"
+    "http://127.0.0.1:8765/*"
   ],
+  "content_security_policy": {
+    "extension_pages": "script-src 'self'; object-src 'none'; base-uri 'self';"
+  },
   "action": {
     "default_title": "KomikGrabber Downloader",
     "default_popup": "popup.html",

@@ -6,6 +6,15 @@ from urllib.parse import urljoin, urlparse
 import requests
 from bs4 import BeautifulSoup
 
+from .security import (
+    MAX_HTML_BYTES,
+    MAX_IMAGES_PER_CHAPTER,
+    MAX_REDIRECTS,
+    SecurityError,
+    safe_filename,
+    validate_public_http_url,
+)
+
 DEFAULT_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) "
@@ -69,11 +78,52 @@ CHALLENGE_SIGNATURES = [
     "enable javascript and cookies to continue",
 ]
 
+sanitize_filename = safe_filename
 
-def sanitize_filename(name: str, fallback: str = "Untitled") -> str:
-    cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]', " ", (name or "")).strip()
-    cleaned = re.sub(r"\s+", " ", cleaned).strip(" .")
-    return cleaned[:110] if cleaned else fallback
+
+def safe_fetch_html(
+    session: requests.Session,
+    url: str,
+    headers: Dict[str, str],
+    timeout: int = 20,
+) -> Tuple[str, str, int]:
+    """
+    Fetch HTML while validating every redirect hop against SSRF and capping response size at MAX_HTML_BYTES.
+    Returns (html_text, final_url, status_code).
+    """
+    current_url = validate_public_http_url(url)
+
+    for _ in range(MAX_REDIRECTS + 1):
+        with session.get(
+            current_url,
+            headers=headers,
+            timeout=timeout,
+            allow_redirects=False,
+            stream=True,
+        ) as resp:
+            if resp.status_code in (301, 302, 303, 307, 308):
+                loc = resp.headers.get("Location")
+                if not loc:
+                    break
+                current_url = validate_public_http_url(urljoin(current_url, loc))
+                continue
+
+            chunks: List[bytes] = []
+            downloaded = 0
+            for chunk in resp.iter_content(chunk_size=65536):
+                if not chunk:
+                    continue
+                downloaded += len(chunk)
+                if downloaded > MAX_HTML_BYTES:
+                    raise ValueError("Ukuran halaman web melebihi batas aman (maks 8 MB).")
+                chunks.append(chunk)
+
+            raw = b"".join(chunks)
+            encoding = resp.encoding or "utf-8"
+            html = raw.decode(encoding, errors="replace")
+            return html, current_url, resp.status_code
+
+    raise RuntimeError("Terlalu banyak pengalihan (redirect) URL.")
 
 
 def parse_srcset_best(srcset: str) -> Optional[str]:
@@ -101,7 +151,7 @@ def normalize_image_url(raw_url: str, base_url: str) -> Optional[str]:
     if not raw_url:
         return None
     cleaned = raw_url.strip().strip("\"'")
-    if not cleaned or cleaned.startswith(("javascript:", "about:", "mailto:", "#")):
+    if not cleaned or cleaned.startswith(("javascript:", "about:", "mailto:", "file:", "#")):
         return None
     if cleaned.startswith("data:image/"):
         if "svg+xml" in cleaned[:60] or len(cleaned) < 2048:
@@ -109,9 +159,12 @@ def normalize_image_url(raw_url: str, base_url: str) -> Optional[str]:
         return cleaned
     if cleaned.startswith("//"):
         parsed_base = urlparse(base_url)
-        scheme = parsed_base.scheme or "https"
+        scheme = parsed_base.scheme if parsed_base.scheme in ("http", "https") else "https"
         return f"{scheme}:{cleaned}"
-    return urljoin(base_url, cleaned)
+    joined = urljoin(base_url, cleaned)
+    if not joined.startswith(("http://", "https://")):
+        return None
+    return joined
 
 
 def classify_image(
@@ -195,8 +248,8 @@ def extract_title_and_chapter(soup: BeautifulSoup, page_url: str) -> Tuple[str, 
             chapter_title = "Chapter 1"
 
     return (
-        sanitize_filename(series_title, "Komik"),
-        sanitize_filename(chapter_title, "Chapter"),
+        safe_filename(series_title, "Komik"),
+        safe_filename(chapter_title, "Chapter"),
     )
 
 
@@ -306,6 +359,8 @@ def _dedupe_and_score(
     results: List[Dict[str, Any]] = []
     idx = 1
     for item in items:
+        if len(results) >= MAX_IMAGES_PER_CHAPTER:
+            break
         url = (item.get("url") or "").strip()
         if not url or url in seen:
             continue
@@ -340,6 +395,23 @@ def _dedupe_and_score(
     return results
 
 
+def _install_playwright_ssrf_guard(context: Any) -> None:
+    """Intercept and abort any browser sub-request attempting to reach non-public / LAN / file URLs."""
+
+    def _guard_route(route: Any) -> None:
+        req_url = route.request.url
+        if req_url.startswith(("data:", "blob:", "about:")):
+            route.continue_()
+            return
+        try:
+            validate_public_http_url(req_url)
+            route.continue_()
+        except Exception:
+            route.abort()
+
+    context.route("**/*", _guard_route)
+
+
 def scan_chapter_fast(
     url: str,
     min_width: int = 280,
@@ -352,21 +424,21 @@ def scan_chapter_fast(
         "Accept-Language": "id-ID,id;q=0.9,en-US;q=0.8,en;q=0.7",
     }
     session = requests.Session()
-    resp = session.get(url, headers=headers, timeout=timeout, allow_redirects=True)
-    html = resp.text or ""
+    html, final_url, status_code = safe_fetch_html(session, url, headers=headers, timeout=timeout)
 
-    if _looks_like_challenge_page(html, resp.status_code):
+    if _looks_like_challenge_page(html, status_code):
         raise PermissionError(
             "Situs ini dilindungi halaman verifikasi anti-bot/Cloudflare. "
             "Buka halaman chapter tersebut di browser kamu, lalu klik ikon Ekstensi Browser KomikGrabber untuk mengirim/mendownload gambarnya langsung!"
         )
-    resp.raise_for_status()
+    if status_code >= 400:
+        raise RuntimeError(f"Server tujuan mengembalikan HTTP {status_code}.")
 
     soup = BeautifulSoup(html, "lxml")
-    series_title, chapter_title = extract_title_and_chapter(soup, resp.url)
+    series_title, chapter_title = extract_title_and_chapter(soup, final_url)
 
-    script_urls = _extract_script_images(html, resp.url)
-    dom_items = _extract_dom_images(soup, resp.url)
+    script_urls = _extract_script_images(html, final_url)
+    dom_items = _extract_dom_images(soup, final_url)
 
     combined: List[Dict[str, Any]] = [{"url": u, "width": None, "height": None, "alt": ""} for u in script_urls]
     combined.extend(dom_items)
@@ -375,8 +447,8 @@ def scan_chapter_fast(
     cookies_dict = session.cookies.get_dict()
 
     return {
-        "source_url": resp.url,
-        "referer": resp.url,
+        "source_url": final_url,
+        "referer": final_url,
         "user_agent": DEFAULT_USER_AGENT,
         "cookies": cookies_dict,
         "series_title": series_title,
@@ -393,6 +465,7 @@ def scan_chapter_browser(
     auto_scroll: bool = True,
     timeout_ms: int = 35000,
 ) -> Dict[str, Any]:
+    validated_url = validate_public_http_url(url)
     from playwright.sync_api import sync_playwright
 
     with sync_playwright() as p:
@@ -415,9 +488,11 @@ def scan_chapter_browser(
                 user_agent=DEFAULT_USER_AGENT,
                 viewport={"width": 1280, "height": 900},
                 locale="id-ID",
+                accept_downloads=False,
             )
+            _install_playwright_ssrf_guard(context)
             page = context.new_page()
-            response = page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
+            response = page.goto(validated_url, wait_until="domcontentloaded", timeout=timeout_ms)
             status_code = response.status if response else 200
             page.wait_for_timeout(1200)
 
@@ -457,7 +532,7 @@ def scan_chapter_browser(
                     }"""
                 )
 
-            final_url = page.url
+            final_url = validate_public_http_url(page.url)
             final_html = page.content()
             dom_eval = page.evaluate(
                 """(selectors) => {
@@ -543,6 +618,7 @@ def scan_chapter(
     min_width: int = 280,
     min_height: int = 180,
 ) -> Dict[str, Any]:
+    validate_public_http_url(url)
     if mode == "browser":
         return scan_chapter_browser(url, min_width=min_width, min_height=min_height, auto_scroll=True)
 
@@ -557,7 +633,7 @@ def scan_chapter(
             browser_selected = sum(1 for img in browser_result["images"] if img["selected"])
             if browser_selected >= selected_count:
                 return browser_result
-        except PermissionError:
+        except (PermissionError, SecurityError):
             raise
         except Exception:
             pass
@@ -566,23 +642,24 @@ def scan_chapter(
 
 
 def extract_series_chapters(url: str, mode: str = "auto") -> Dict[str, Any]:
+    validated_url = validate_public_http_url(url)
     headers = {
         "User-Agent": DEFAULT_USER_AGENT,
         "Accept-Language": "id-ID,id;q=0.9,en-US;q=0.8",
     }
     html = ""
-    final_url = url
+    final_url = validated_url
 
     if mode != "browser":
-        resp = requests.get(url, headers=headers, timeout=20)
-        if _looks_like_challenge_page(resp.text, resp.status_code):
+        session = requests.Session()
+        html, final_url, status_code = safe_fetch_html(session, validated_url, headers=headers, timeout=20)
+        if _looks_like_challenge_page(html, status_code):
             raise PermissionError(
                 "Halaman daftar chapter dilindungi verifikasi anti-bot. "
                 "Buka halaman seri tersebut di browser dan gunakan fitur 'Batch TOC' pada Ekstensi KomikGrabber!"
             )
-        resp.raise_for_status()
-        html = resp.text
-        final_url = resp.url
+        if status_code >= 400:
+            raise RuntimeError(f"Server tujuan mengembalikan HTTP {status_code}.")
 
     chapters = _parse_chapter_links(html, final_url) if html else []
 
@@ -593,14 +670,18 @@ def extract_series_chapters(url: str, mode: str = "auto") -> Dict[str, Any]:
             with sync_playwright() as p:
                 browser = p.chromium.launch(headless=True)
                 try:
-                    page = browser.new_page(user_agent=DEFAULT_USER_AGENT)
-                    page.goto(url, wait_until="domcontentloaded", timeout=30000)
+                    context = browser.new_context(user_agent=DEFAULT_USER_AGENT, accept_downloads=False)
+                    _install_playwright_ssrf_guard(context)
+                    page = context.new_page()
+                    page.goto(validated_url, wait_until="domcontentloaded", timeout=30000)
                     page.wait_for_timeout(1500)
-                    final_url = page.url
+                    final_url = validate_public_http_url(page.url)
                     html = page.content()
                 finally:
                     browser.close()
             chapters = _parse_chapter_links(html, final_url)
+        except SecurityError:
+            raise
         except Exception:
             if not chapters and mode == "browser":
                 raise
@@ -646,11 +727,11 @@ def _parse_chapter_links(html: str, base_url: str) -> List[Dict[str, Any]]:
 
     for a in anchors:
         href = (a.get("href") or "").strip()
-        if not href or href.startswith(("#", "javascript:")):
+        if not href or href.startswith(("#", "javascript:", "mailto:")):
             continue
         full_url = urljoin(base_url, href)
         parsed = urlparse(full_url)
-        if parsed.netloc.lower() != base_host:
+        if parsed.scheme not in ("http", "https") or parsed.netloc.lower() != base_host:
             continue
         if full_url in seen_urls or full_url.rstrip("/") == base_url.rstrip("/"):
             continue

@@ -8,19 +8,59 @@ import zipfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 from xml.sax.saxutils import escape as xml_escape
 
 import requests
 from PIL import Image
 
-from .extractor import DEFAULT_USER_AGENT, sanitize_filename
+from .extractor import DEFAULT_USER_AGENT
+from .security import (
+    MAX_IMAGE_BYTES,
+    MAX_IMAGES_PER_CHAPTER,
+    MAX_REDIRECTS,
+    SecurityError,
+    ensure_path_within,
+    safe_filename,
+    validate_public_http_url,
+)
 
-Image.MAX_IMAGE_PIXELS = 250_000_000
+# Allow tall Webtoon strips while blocking multi-gigabyte decompression bombs
+Image.MAX_IMAGE_PIXELS = 85_000_000
+
+ALLOWED_PIL_FORMATS = {"JPEG", "PNG", "WEBP", "GIF", "BMP"}
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 DEFAULT_DOWNLOAD_DIR = BASE_DIR / "downloads"
 DEFAULT_DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def _verify_and_detect_image(raw_bytes: bytes) -> str:
+    """
+    Verify downloaded bytes are a genuine, safe raster image via Pillow header & structure check.
+    Prevents malicious servers from dropping executables (.exe/.bat), HTML, or SVG scripts disguised as .jpg.
+    Returns canonical extension ('jpg', 'png', 'webp', 'gif', 'bmp').
+    """
+    if not raw_bytes:
+        raise ValueError("Data gambar kosong (0 byte).")
+    if len(raw_bytes) > MAX_IMAGE_BYTES:
+        raise ValueError("Ukuran file gambar melebihi batas aman (maks 35 MB).")
+
+    try:
+        with Image.open(io.BytesIO(raw_bytes)) as im:
+            fmt = (im.format or "").upper()
+            if fmt not in ALLOWED_PIL_FORMATS:
+                raise SecurityError(f"Format file '{fmt or 'UNKNOWN'}' ditolak (bukan gambar bitmap valid).")
+            if im.width * im.height > Image.MAX_IMAGE_PIXELS:
+                raise SecurityError("Resolusi gambar melebihi batas aman (proteksi Decompression Bomb).")
+            im.verify()
+    except SecurityError:
+        raise
+    except Exception as exc:
+        raise ValueError(f"File bukan gambar valid atau rusak: {exc}") from exc
+
+    ext_map = {"JPEG": "jpg", "PNG": "png", "WEBP": "webp", "GIF": "gif", "BMP": "bmp"}
+    return ext_map[fmt]
 
 
 def fetch_image_bytes(
@@ -30,17 +70,25 @@ def fetch_image_bytes(
     cookies: Optional[Dict[str, str]] = None,
     timeout: int = 25,
 ) -> Tuple[bytes, str]:
+    """Download single image bytes with SSRF check, streaming size cap, magic-byte verification, and retry."""
     if url.startswith("data:image/"):
+        if len(url) > int(MAX_IMAGE_BYTES * 1.4):
+            raise SecurityError("Data URI gambar melebihi batas ukuran aman.")
         header, encoded = url.split(",", 1)
-        mime_match = re.search(r"data:image/([a-zA-Z0-9+.-]+)", header)
-        ext = (mime_match.group(1).lower() if mime_match else "png").replace("jpeg", "jpg")
-        if ";base64" in header:
-            return base64.b64decode(encoded), ext
-        return encoded.encode("utf-8"), ext
+        if "svg" in header.lower():
+            raise SecurityError("Gambar SVG ditolak demi keamanan.")
+        raw = base64.b64decode(encoded) if ";base64" in header else encoded.encode("utf-8")
+        ext = _verify_and_detect_image(raw)
+        return raw, ext
 
+    validated_start_url = validate_public_http_url(url)
     ua = user_agent or DEFAULT_USER_AGENT
     parsed_ref = urlparse(referer) if referer else None
-    origin_ref = f"{parsed_ref.scheme}://{parsed_ref.netloc}/" if (parsed_ref and parsed_ref.scheme) else None
+    origin_ref = (
+        f"{parsed_ref.scheme}://{parsed_ref.netloc}/"
+        if (parsed_ref and parsed_ref.scheme in ("http", "https") and parsed_ref.netloc)
+        else None
+    )
 
     referer_attempts: List[Optional[str]] = []
     for candidate in (referer, origin_ref, None):
@@ -52,55 +100,65 @@ def fetch_image_bytes(
         ref_to_use = referer_attempts[min(attempt_idx, len(referer_attempts) - 1)]
         headers = {
             "User-Agent": ua,
-            "Accept": "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8",
+            "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
         }
         if ref_to_use:
             headers["Referer"] = ref_to_use
 
         try:
-            resp = requests.get(
-                url,
-                headers=headers,
-                cookies=cookies or None,
-                timeout=timeout,
-            )
-            if resp.status_code in (403, 401) and attempt_idx < len(referer_attempts) - 1:
-                last_err = RuntimeError(f"HTTP {resp.status_code} saat mengambil gambar")
-                continue
-            resp.raise_for_status()
-            content = resp.content
-            if not content:
-                raise RuntimeError("File gambar kosong (0 byte)")
+            current_url = validated_start_url
+            raw_bytes: Optional[bytes] = None
 
-            ctype = (resp.headers.get("Content-Type") or "").lower()
-            ext = _detect_ext(content, ctype, url)
-            return content, ext
+            for _ in range(MAX_REDIRECTS + 1):
+                with requests.get(
+                    current_url,
+                    headers=headers,
+                    cookies=cookies or None,
+                    timeout=timeout,
+                    allow_redirects=False,
+                    stream=True,
+                ) as resp:
+                    if resp.status_code in (301, 302, 303, 307, 308):
+                        loc = resp.headers.get("Location")
+                        if not loc:
+                            break
+                        current_url = validate_public_http_url(urljoin(current_url, loc))
+                        continue
+
+                    if resp.status_code in (403, 401) and attempt_idx < len(referer_attempts) - 1:
+                        last_err = RuntimeError(f"HTTP {resp.status_code} saat mengambil gambar")
+                        break
+
+                    resp.raise_for_status()
+
+                    cl = resp.headers.get("Content-Length")
+                    if cl and cl.isdigit() and int(cl) > MAX_IMAGE_BYTES:
+                        raise SecurityError("Ukuran gambar dari server melebihi batas aman (35 MB).")
+
+                    chunks: List[bytes] = []
+                    total_read = 0
+                    for chunk in resp.iter_content(chunk_size=65536):
+                        if not chunk:
+                            continue
+                        total_read += len(chunk)
+                        if total_read > MAX_IMAGE_BYTES:
+                            raise SecurityError("Stream gambar dihentikan karena melebihi batas aman (35 MB).")
+                        chunks.append(chunk)
+                    raw_bytes = b"".join(chunks)
+                    break
+
+            if raw_bytes is None:
+                continue
+
+            ext = _verify_and_detect_image(raw_bytes)
+            return raw_bytes, ext
+        except SecurityError:
+            raise
         except Exception as exc:
             last_err = exc
             time.sleep(0.4 * (attempt_idx + 1))
 
-    raise RuntimeError(f"Gagal mengunduh gambar {url}: {last_err}")
-
-
-def _detect_ext(data: bytes, content_type: str, url: str) -> str:
-    if data[:3] == b"\xff\xd8\xff":
-        return "jpg"
-    if data[:8] == b"\x89PNG\r\n\x1a\n":
-        return "png"
-    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
-        return "webp"
-    if data[:6] in (b"GIF87a", b"GIF89a"):
-        return "gif"
-
-    for token, mapped in (("jpeg", "jpg"), ("jpg", "jpg"), ("png", "png"), ("webp", "webp"), ("gif", "gif")):
-        if token in content_type:
-            return mapped
-
-    path_lower = (urlparse(url).path or "").lower()
-    for ext in ("jpg", "jpeg", "png", "webp", "gif", "bmp"):
-        if path_lower.endswith(f".{ext}"):
-            return "jpg" if ext == "jpeg" else ext
-    return "jpg"
+    raise RuntimeError(f"Gagal mengunduh gambar: {last_err}")
 
 
 def _to_rgb(img: Image.Image) -> Image.Image:
@@ -139,14 +197,14 @@ def convert_and_save_page(
     prefix = str(page_num).zfill(max(3, total_digits))
 
     if target_fmt == "original":
-        out_path = dest_dir / f"{prefix}.{detected_ext}"
+        out_path = ensure_path_within(dest_dir / f"{prefix}.{detected_ext}", dest_dir)
         out_path.write_bytes(raw_bytes)
         return [out_path]
 
     with Image.open(io.BytesIO(raw_bytes)) as im:
         im.load()
         if target_fmt == "png":
-            out_path = dest_dir / f"{prefix}.png"
+            out_path = ensure_path_within(dest_dir / f"{prefix}.png", dest_dir)
             im.save(out_path, format="PNG", optimize=True)
             return [out_path]
 
@@ -154,13 +212,13 @@ def convert_and_save_page(
         segments = _slice_tall_image(rgb, max_height=60000)
         saved_paths: List[Path] = []
         if len(segments) == 1:
-            out_path = dest_dir / f"{prefix}.jpg"
+            out_path = ensure_path_within(dest_dir / f"{prefix}.jpg", dest_dir)
             segments[0].save(out_path, format="JPEG", quality=jpg_quality, optimize=True)
             saved_paths.append(out_path)
         else:
             for s_idx, seg in enumerate(segments, start=1):
                 suffix = chr(ord("a") + s_idx - 1) if s_idx <= 26 else f"p{s_idx}"
-                out_path = dest_dir / f"{prefix}_{suffix}.jpg"
+                out_path = ensure_path_within(dest_dir / f"{prefix}_{suffix}.jpg", dest_dir)
                 seg.save(out_path, format="JPEG", quality=jpg_quality, optimize=True)
                 saved_paths.append(out_path)
         return saved_paths
@@ -253,17 +311,25 @@ def download_and_package_chapter(
 ) -> Dict[str, Any]:
     if not image_urls:
         raise ValueError("Daftar gambar yang dipilih kosong.")
+    if len(image_urls) > MAX_IMAGES_PER_CHAPTER:
+        raise SecurityError(f"Jumlah halaman melebihi batas maksimum ({MAX_IMAGES_PER_CHAPTER} halaman per chapter).")
 
-    formats = [f.lower() for f in (output_formats or ["folder", "zip"])]
+    allowed_formats = {"folder", "zip", "cbz", "pdf"}
+    formats = [f.lower() for f in (output_formats or ["folder", "zip"]) if f.lower() in allowed_formats]
+    if not formats:
+        formats = ["folder", "zip"]
     keep_folder = "folder" in formats
 
-    safe_series = sanitize_filename(series_title, "Komik")
-    safe_chapter = sanitize_filename(chapter_title, "Chapter")
-    root_dir = Path(download_root) if download_root else DEFAULT_DOWNLOAD_DIR
-    series_dir = root_dir / safe_series
+    safe_series = safe_filename(series_title, "Komik")
+    safe_chapter = safe_filename(chapter_title, "Chapter")
+
+    root_dir = (Path(download_root) if download_root else DEFAULT_DOWNLOAD_DIR).resolve()
+    root_dir.mkdir(parents=True, exist_ok=True)
+
+    series_dir = ensure_path_within(root_dir / safe_series, root_dir)
     series_dir.mkdir(parents=True, exist_ok=True)
 
-    chapter_dir = series_dir / safe_chapter
+    chapter_dir = ensure_path_within(series_dir / safe_chapter, series_dir)
     if chapter_dir.exists():
         shutil.rmtree(chapter_dir, ignore_errors=True)
     chapter_dir.mkdir(parents=True, exist_ok=True)
@@ -293,7 +359,7 @@ def download_and_package_chapter(
             for idx, u in enumerate(image_urls, start=1)
         }
         for fut in as_completed(future_map):
-            idx, u = future_map[fut]
+            idx, _ = future_map[fut]
             try:
                 page_idx, raw_bytes, ext = fut.result()
                 with lock:
@@ -329,20 +395,20 @@ def download_and_package_chapter(
         )
         ordered_files.extend(saved)
 
-    base_archive_name = f"{safe_series} - {safe_chapter}"
+    base_archive_name = safe_filename(f"{safe_series} - {safe_chapter}", "Chapter")
     outputs: Dict[str, str] = {}
 
     if "zip" in formats:
         if progress_callback:
             progress_callback(total, total, "Membuat arsip ZIP...")
-        zip_path = series_dir / f"{base_archive_name}.zip"
+        zip_path = ensure_path_within(series_dir / f"{base_archive_name}.zip", series_dir)
         create_zip_archive(ordered_files, zip_path)
         outputs["zip"] = str(zip_path)
 
     if "cbz" in formats:
         if progress_callback:
             progress_callback(total, total, "Membuat file komik CBZ...")
-        cbz_path = series_dir / f"{base_archive_name}.cbz"
+        cbz_path = ensure_path_within(series_dir / f"{base_archive_name}.cbz", series_dir)
         xml_str = build_comic_info_xml(
             series_title=safe_series,
             chapter_title=safe_chapter,
@@ -355,7 +421,7 @@ def download_and_package_chapter(
     if "pdf" in formats:
         if progress_callback:
             progress_callback(total, total, "Menyusun dokumen PDF...")
-        pdf_path = series_dir / f"{base_archive_name}.pdf"
+        pdf_path = ensure_path_within(series_dir / f"{base_archive_name}.pdf", series_dir)
         create_pdf_document(ordered_files, pdf_path)
         outputs["pdf"] = str(pdf_path)
 

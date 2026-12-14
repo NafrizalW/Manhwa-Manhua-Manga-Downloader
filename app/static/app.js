@@ -2,6 +2,8 @@ const state = {
   currentScan: null,
   tocChapters: [],
   downloadDir: "",
+  hasActiveJobs: false,
+  pollTimer: null,
 };
 
 document.querySelectorAll(".tab").forEach((btn) => {
@@ -29,8 +31,8 @@ function getCheckedValues(name) {
 }
 
 function proxyImgUrl(url, referer) {
-  if (url.startsWith("data:image/")) return url;
-  const params = new URLSearchParams({ url, referer: referer || "" });
+  if (typeof url === "string" && url.startsWith("data:image/")) return url;
+  const params = new URLSearchParams({ url: String(url || ""), referer: referer || "" });
   return `/api/proxy-image?${params.toString()}`;
 }
 
@@ -91,7 +93,7 @@ function loadScanData(data) {
 
 function renderImageGrid() {
   const grid = document.getElementById("imageGrid");
-  grid.innerHTML = "";
+  grid.textContent = "";
   if (!state.currentScan || !state.currentScan.images) return;
 
   const showFiltered = document.getElementById("toggleShowFiltered").checked;
@@ -115,25 +117,61 @@ function renderImageGrid() {
     const dimText = img.width && img.height ? `${img.width}×${img.height}` : "Auto";
     const srcUrl = proxyImgUrl(img.url, referer);
 
-    card.innerHTML = `
-      <div class="img-thumb-wrap">
-        <img src="${srcUrl}" loading="lazy" alt="Page ${idx + 1}" />
-        <div class="img-badge-top">
-          <span class="page-num">#${String(idx + 1).padStart(2, "0")}</span>
-          <button type="button" class="zoom-btn" title="Perbesar gambar">🔍</button>
-        </div>
-      </div>
-      <div class="img-meta">
-        <div class="img-meta-row">
-          <span>${dimText} • ${img.format || "IMG"}</span>
-          <input type="checkbox" ${img.selected ? "checked" : ""} />
-        </div>
-        ${img.filter_reason ? `<div class="filter-reason">⚠️ ${img.filter_reason}</div>` : ""}
-      </div>
-    `;
+    const thumbWrap = document.createElement("div");
+    thumbWrap.className = "img-thumb-wrap";
+
+    const imgEl = document.createElement("img");
+    imgEl.src = srcUrl;
+    imgEl.loading = "lazy";
+    imgEl.alt = `Page ${idx + 1}`;
+    thumbWrap.appendChild(imgEl);
+
+    const badgeTop = document.createElement("div");
+    badgeTop.className = "img-badge-top";
+
+    const pageNum = document.createElement("span");
+    pageNum.className = "page-num";
+    pageNum.textContent = `#${String(idx + 1).padStart(2, "0")}`;
+
+    const zoomBtn = document.createElement("button");
+    zoomBtn.type = "button";
+    zoomBtn.className = "zoom-btn";
+    zoomBtn.title = "Perbesar gambar";
+    zoomBtn.textContent = "🔍";
+
+    badgeTop.appendChild(pageNum);
+    badgeTop.appendChild(zoomBtn);
+    thumbWrap.appendChild(badgeTop);
+
+    const meta = document.createElement("div");
+    meta.className = "img-meta";
+
+    const metaRow = document.createElement("div");
+    metaRow.className = "img-meta-row";
+
+    const dimSpan = document.createElement("span");
+    dimSpan.textContent = `${dimText} • ${img.format || "IMG"}`;
+
+    const checkbox = document.createElement("input");
+    checkbox.type = "checkbox";
+    checkbox.checked = Boolean(img.selected);
+
+    metaRow.appendChild(dimSpan);
+    metaRow.appendChild(checkbox);
+    meta.appendChild(metaRow);
+
+    if (img.filter_reason) {
+      const reasonDiv = document.createElement("div");
+      reasonDiv.className = "filter-reason";
+      reasonDiv.textContent = `⚠️ ${img.filter_reason}`;
+      meta.appendChild(reasonDiv);
+    }
+
+    card.appendChild(thumbWrap);
+    card.appendChild(meta);
 
     card.addEventListener("click", (e) => {
-      if (e.target.classList.contains("zoom-btn")) {
+      if (e.target === zoomBtn) {
         openLightbox(srcUrl, `Halaman #${idx + 1} (${dimText})`);
         return;
       }
@@ -250,19 +288,25 @@ async function handleFetchChapters() {
 
 function renderTocList() {
   const container = document.getElementById("chapterListGrid");
-  container.innerHTML = "";
+  container.textContent = "";
 
   state.tocChapters.forEach((ch) => {
     const label = document.createElement("label");
     label.className = "chap-item";
-    label.innerHTML = `
-      <input type="checkbox" ${ch.selected ? "checked" : ""} />
-      <span>${ch.title}</span>
-    `;
-    label.querySelector("input").addEventListener("change", (e) => {
+
+    const cb = document.createElement("input");
+    cb.type = "checkbox";
+    cb.checked = Boolean(ch.selected);
+    cb.addEventListener("change", (e) => {
       ch.selected = e.target.checked;
       updateTocCount();
     });
+
+    const span = document.createElement("span");
+    span.textContent = ch.title;
+
+    label.appendChild(cb);
+    label.appendChild(span);
     container.appendChild(label);
   });
 
@@ -299,6 +343,32 @@ async function queueBatchJobs(jobsList) {
   await refreshQueue();
 }
 
+async function openLocalPath(pathStr) {
+  await fetch("/api/open-folder", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ path: pathStr || "" }),
+  });
+}
+
+async function removeJob(jobId) {
+  await fetch(`/api/queue/${encodeURIComponent(jobId)}`, { method: "DELETE" });
+  await refreshQueue();
+}
+
+function scheduleNextPoll() {
+  if (state.pollTimer) clearTimeout(state.pollTimer);
+  // Fast polling (1.5s) ONLY while jobs are actively running; calm 15s check when idle
+  const delayMs = state.hasActiveJobs ? 1500 : 15000;
+  state.pollTimer = setTimeout(async () => {
+    if (!document.hidden || state.hasActiveJobs) {
+      await refreshQueue();
+    } else {
+      scheduleNextPoll();
+    }
+  }, delayMs);
+}
+
 async function refreshQueue() {
   try {
     const res = await fetch("/api/queue");
@@ -310,12 +380,23 @@ async function refreshQueue() {
 
     const listEl = document.getElementById("queueList");
     const jobs = json.jobs || [];
+    state.hasActiveJobs = jobs.some((j) => ["queued", "scanning", "downloading", "packaging"].includes(j.status));
+
     if (jobs.length === 0) {
       listEl.innerHTML = `<div class="empty-state">Belum ada antrean download. Scan chapter atau kirim dari Ekstensi Browser!</div>`;
       return;
     }
 
-    listEl.innerHTML = "";
+    listEl.textContent = "";
+    const statusLabels = {
+      queued: "Antre",
+      scanning: "Scan",
+      downloading: "Unduh",
+      packaging: "Proses",
+      completed: "Selesai",
+      failed: "Gagal",
+    };
+
     jobs.forEach((job) => {
       const pct =
         job.progress_total > 0
@@ -324,72 +405,95 @@ async function refreshQueue() {
           ? 100
           : 12;
 
-      const statusLabels = {
-        queued: "Antre",
-        scanning: "Scan",
-        downloading: "Unduh",
-        packaging: "Proses",
-        completed: "Selesai",
-        failed: "Gagal",
-      };
-
       const card = document.createElement("div");
       card.className = "job-card";
 
-      let actionButtons = "";
+      const top = document.createElement("div");
+      top.className = "job-top";
+
+      const infoWrap = document.createElement("div");
+      const titleDiv = document.createElement("div");
+      titleDiv.className = "job-title";
+      titleDiv.textContent = `${job.series_title || ""} — ${job.chapter_title || ""}`;
+
+      const subDiv = document.createElement("div");
+      subDiv.className = "job-sub";
+      subDiv.textContent = job.message || "";
+
+      infoWrap.appendChild(titleDiv);
+      infoWrap.appendChild(subDiv);
+
+      const stBadge = document.createElement("span");
+      const safeStatus = /^[a-z]+$/.test(job.status) ? job.status : "queued";
+      stBadge.className = `job-status st-${safeStatus}`;
+      stBadge.textContent = statusLabels[job.status] || job.status;
+
+      top.appendChild(infoWrap);
+      top.appendChild(stBadge);
+
+      const track = document.createElement("div");
+      track.className = "progress-track";
+      const fill = document.createElement("div");
+      fill.className = "progress-fill";
+      fill.style.width = `${pct}%`;
+      track.appendChild(fill);
+
+      card.appendChild(top);
+      card.appendChild(track);
+
+      const actions = document.createElement("div");
+      actions.className = "job-actions";
+      let hasActions = false;
+
       if (job.status === "completed" && job.outputs) {
         if (job.series_dir || job.outputs.folder) {
-          const targetPath = (job.outputs.folder || job.series_dir).replace(/\\/g, "\\\\");
-          actionButtons += `<button class="dl-chip" onclick="openLocalPath('${targetPath}')">📂 Folder</button>`;
+          const folderBtn = document.createElement("button");
+          folderBtn.type = "button";
+          folderBtn.className = "dl-chip";
+          folderBtn.textContent = "📂 Folder";
+          folderBtn.addEventListener("click", () => openLocalPath(job.outputs.folder || job.series_dir));
+          actions.appendChild(folderBtn);
+          hasActions = true;
         }
         ["pdf", "cbz", "zip"].forEach((fmt) => {
           if (job.outputs[fmt]) {
-            actionButtons += `<a class="dl-chip" href="/api/download-file?job_id=${job.id}&fmt=${fmt}">⬇️ ${fmt.toUpperCase()}</a>`;
+            const link = document.createElement("a");
+            link.className = "dl-chip";
+            link.href = `/api/download-file?job_id=${encodeURIComponent(job.id)}&fmt=${fmt}`;
+            link.textContent = `⬇️ ${fmt.toUpperCase()}`;
+            actions.appendChild(link);
+            hasActions = true;
           }
         });
       }
+
       if (["queued", "completed", "failed"].includes(job.status)) {
-        actionButtons += `<button class="dl-chip" onclick="removeJob('${job.id}')">✕</button>`;
+        const delBtn = document.createElement("button");
+        delBtn.type = "button";
+        delBtn.className = "dl-chip";
+        delBtn.textContent = "✕";
+        delBtn.addEventListener("click", () => removeJob(job.id));
+        actions.appendChild(delBtn);
+        hasActions = true;
       }
 
-      card.innerHTML = `
-        <div class="job-top">
-          <div>
-            <div class="job-title">${escapeHtml(job.series_title)} — ${escapeHtml(job.chapter_title)}</div>
-            <div class="job-sub">${escapeHtml(job.message || "")}</div>
-          </div>
-          <span class="job-status st-${job.status}">${statusLabels[job.status] || job.status}</span>
-        </div>
-        <div class="progress-track">
-          <div class="progress-fill" style="width: ${pct}%"></div>
-        </div>
-        ${actionButtons ? `<div class="job-actions">${actionButtons}</div>` : ""}
-      `;
+      if (hasActions) {
+        card.appendChild(actions);
+      }
+
       listEl.appendChild(card);
     });
-  } catch (_) {}
+  } catch (_) {
+  } finally {
+    scheduleNextPoll();
+  }
 }
 
-function escapeHtml(str) {
-  return String(str || "")
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
-}
-
-window.openLocalPath = async function (pathStr) {
-  await fetch("/api/open-folder", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ path: pathStr || "" }),
-  });
-};
-
-window.removeJob = async function (jobId) {
-  await fetch(`/api/queue/${jobId}`, { method: "DELETE" });
-  await refreshQueue();
-};
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden) {
+    refreshQueue();
+  }
+});
 
 document.getElementById("btnScanChapter").addEventListener("click", handleScanChapter);
 document.getElementById("chapterUrl").addEventListener("keydown", (e) => {
@@ -477,19 +581,18 @@ document.getElementById("btnClearFinished").addEventListener("click", async () =
   await refreshQueue();
 });
 
-document.getElementById("btnOpenRootFolder").addEventListener("click", () => window.openLocalPath(""));
+document.getElementById("btnOpenRootFolder").addEventListener("click", () => openLocalPath(""));
 document.getElementById("btnOpenExtensionFolder").addEventListener("click", async () => {
   const extDir = state.downloadDir ? state.downloadDir.replace(/[\\/]downloads$/i, "\\extension") : "";
-  await window.openLocalPath(extDir);
+  await openLocalPath(extDir);
 });
 
 async function initApp() {
   await refreshQueue();
-  setInterval(refreshQueue, 1800);
 
   const params = new URLSearchParams(window.location.search);
   const draftId = params.get("draft");
-  if (draftId) {
+  if (draftId && /^[a-zA-Z0-9]+$/.test(draftId)) {
     try {
       const res = await fetch(`/api/bridge/draft/${encodeURIComponent(draftId)}`);
       const json = await res.json();

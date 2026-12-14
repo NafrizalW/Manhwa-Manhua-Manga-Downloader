@@ -93,6 +93,11 @@ class QueueManager:
         with self._lock:
             self._jobs[job_id] = job
             self._order.insert(0, job_id)
+            # Cap stored job history to 300 entries to prevent unbounded RAM growth
+            if len(self._order) > 300:
+                old_id = self._order.pop()
+                if self._jobs.get(old_id, {}).get("status") in ("completed", "failed", "cancelled"):
+                    self._jobs.pop(old_id, None)
         self._task_queue.put(job_id)
         return self._public_job(job)
 

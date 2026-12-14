@@ -15,6 +15,19 @@ function setMsg(text) {
   el.classList.remove("hidden");
 }
 
+function escapeXml(str) {
+  return String(str || "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&apos;");
+}
+
+function isSafePreviewSrc(url) {
+  return typeof url === "string" && /^(https?:\/\/|data:image\/(jpeg|png|webp|gif|bmp)|blob:)/i.test(url);
+}
+
 async function checkServer() {
   const badge = document.getElementById("serverStatus");
   try {
@@ -36,7 +49,10 @@ async function checkServer() {
 
 async function ensureContentScript() {
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-  if (!tab || !tab.id || !tab.url || !tab.url.startsWith("http")) {
+  if (!tab || !tab.id) {
+    throw new Error("Tidak ada tab aktif yang terdeteksi.");
+  }
+  if (tab.url && !tab.url.startsWith("http://") && !tab.url.startsWith("https://")) {
     throw new Error("Buka tab situs manga/manhwa (http/https) terlebih dahulu.");
   }
   currentTabId = tab.id;
@@ -75,7 +91,7 @@ function renderImagesPanel(data) {
 
 function refreshThumbList() {
   const list = document.getElementById("thumbList");
-  list.innerHTML = "";
+  list.textContent = "";
   if (!currentScan) return;
 
   let selCount = 0;
@@ -84,16 +100,35 @@ function refreshThumbList() {
     const row = document.createElement("div");
     row.className = `thumb-item ${img.selected ? "active" : ""}`;
     const dim = img.width && img.height ? `${img.width}×${img.height}` : "Auto";
-    row.innerHTML = `
-      <input type="checkbox" ${img.selected ? "checked" : ""} />
-      <img src="${img.url}" loading="lazy" />
-      <div class="thumb-info">
-        <div class="thumb-title">#${String(idx + 1).padStart(2, "0")} • ${dim} • ${img.format}</div>
-        <div class="thumb-sub ${img.filter_reason ? "warn" : ""}">
-          ${img.filter_reason ? `Disaring: ${img.filter_reason}` : img.url}
-        </div>
-      </div>
-    `;
+
+    const cb = document.createElement("input");
+    cb.type = "checkbox";
+    cb.checked = Boolean(img.selected);
+
+    const thumb = document.createElement("img");
+    thumb.loading = "lazy";
+    if (isSafePreviewSrc(img.url)) {
+      thumb.src = img.url;
+    }
+
+    const info = document.createElement("div");
+    info.className = "thumb-info";
+
+    const title = document.createElement("div");
+    title.className = "thumb-title";
+    title.textContent = `#${String(idx + 1).padStart(2, "0")} • ${dim} • ${img.format || "IMG"}`;
+
+    const sub = document.createElement("div");
+    sub.className = `thumb-sub ${img.filter_reason ? "warn" : ""}`;
+    sub.textContent = img.filter_reason ? `Disaring: ${img.filter_reason}` : String(img.url || "");
+
+    info.appendChild(title);
+    info.appendChild(sub);
+
+    row.appendChild(cb);
+    row.appendChild(thumb);
+    row.appendChild(info);
+
     row.addEventListener("click", () => {
       img.selected = !img.selected;
       refreshThumbList();
@@ -235,8 +270,8 @@ async function handleStandaloneZip() {
   const formats = Array.from(document.querySelectorAll('input[name="fmt"]:checked')).map((e) => e.value);
   const useCbz = formats.includes("cbz") && !formats.includes("zip");
 
-  const series = (document.getElementById("seriesInput").value.trim() || "Komik").replace(/[<>:"/\\|?*]/g, " ");
-  const chapter = (document.getElementById("chapterInput").value.trim() || "Chapter 1").replace(/[<>:"/\\|?*]/g, " ");
+  const series = (document.getElementById("seriesInput").value.trim() || "Komik").replace(/[<>:"/\\|?*]/g, " ").trim();
+  const chapter = (document.getElementById("chapterInput").value.trim() || "Chapter 1").replace(/[<>:"/\\|?*]/g, " ").trim();
   const digits = Math.max(3, String(chosen.length).length);
 
   const zipEntries = [];
@@ -267,7 +302,7 @@ async function handleStandaloneZip() {
   if (useCbz) {
     const xml =
       `<?xml version="1.0" encoding="utf-8"?>\n` +
-      `<ComicInfo><Series>${series}</Series><Title>${chapter}</Title>` +
+      `<ComicInfo><Series>${escapeXml(series)}</Series><Title>${escapeXml(chapter)}</Title>` +
       `<PageCount>${zipEntries.length}</PageCount><Manga>Yes</Manga></ComicInfo>`;
     zipEntries.push({ name: "ComicInfo.xml", data: xml });
   }
@@ -298,7 +333,7 @@ function renderTocPanel(data) {
 
 function refreshTocList() {
   const list = document.getElementById("tocList");
-  list.innerHTML = "";
+  list.textContent = "";
   if (!tocData) return;
 
   let count = 0;
@@ -306,11 +341,20 @@ function refreshTocList() {
     if (ch.selected) count++;
     const row = document.createElement("label");
     row.className = "toc-item";
-    row.innerHTML = `<input type="checkbox" ${ch.selected ? "checked" : ""} /> <span>${ch.title}</span>`;
-    row.querySelector("input").addEventListener("change", (e) => {
+
+    const cb = document.createElement("input");
+    cb.type = "checkbox";
+    cb.checked = Boolean(ch.selected);
+    cb.addEventListener("change", (e) => {
       ch.selected = e.target.checked;
       refreshTocList();
     });
+
+    const span = document.createElement("span");
+    span.textContent = String(ch.title || "");
+
+    row.appendChild(cb);
+    row.appendChild(span);
     list.appendChild(row);
   });
   document.getElementById("tocCountInfo").textContent = `${count} / ${tocData.chapters.length} chapter dipilih`;
